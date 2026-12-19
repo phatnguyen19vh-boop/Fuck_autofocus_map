@@ -1,0 +1,110 @@
+name: Build Maps AudioFocus Fix APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Tên phiên bản (ví dụ: 1.0.0)"
+        required: false
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Tải mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Thiết lập JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Thiết lập Gradle (không cần gradle-wrapper.jar)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Biên dịch APK Release chưa ký
+        env:
+          INPUT_VERSION: ${{ inputs.version_name }}
+        run: |
+          set -euo pipefail
+          VER="${INPUT_VERSION:-1.0.0}"
+          echo "APP_VERSION=$VER" >> "$GITHUB_ENV"
+          gradle assembleRelease \
+            -PappVersionName="$VER" \
+            -PappVersionCode="${{ github.run_number }}"
+
+      - name: Căn chỉnh và ký APK (tắt v4 .idsig)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS_DIR="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="app-aligned.apk"
+          FINAL_APK="MapsAudioFocusFix-v${APP_VERSION}-b${{ github.run_number }}.apk"
+
+          "$BUILD_TOOLS_DIR/zipalign" -p -f -v 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "Đang dùng keystore cố định từ GitHub Secrets..."
+            echo "$KEYSTORE_BASE64" | base64 -d > release.jks
+            KS_PASS="${KEYSTORE_PASSWORD}"
+            K_ALIAS="${KEY_ALIAS}"
+            K_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+          else
+            echo "Chưa có Secrets keystore -> tạo keystore tạm cho bản build này..."
+            KS_PASS="android123"
+            K_ALIAS="mapsfix"
+            K_PASS="android123"
+            keytool -genkeypair -v \
+              -keystore release.jks \
+              -storetype PKCS12 \
+              -alias "$K_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KS_PASS" \
+              -keypass "$K_PASS" \
+              -dname "CN=Phat, OU=Mod, O=Local, L=HCM, ST=HCM, C=VN"
+          fi
+
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks release.jks \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$K_ALIAS" \
+            --key-pass "pass:$K_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --out "$FINAL_APK" \
+            "$ALIGNED_APK"
+
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$FINAL_APK"
+          rm -f release.jks "$ALIGNED_APK"
+          echo "FINAL_APK=$FINAL_APK" >> "$GITHUB_ENV"
+
+      - name: Đăng APK lên GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "v${{ env.APP_VERSION }}-b${{ github.run_number }}"
+          name: "Maps AudioFocus Fix v${{ env.APP_VERSION }} (Build ${{ github.run_number }})"
+          body: |
+            Bản build tự động module Vector/LSPosed **Maps AudioFocus Fix**.
+            - Tầng 1: Hook trực tiếp `AudioManager.requestAudioFocus` trong Google Maps.
+            - Tầng 2 (dự phòng): Hook `MediaFocusControl` trong `System Framework`.
+          files: |
+            ${{ env.FINAL_APK }}
